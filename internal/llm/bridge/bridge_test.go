@@ -180,6 +180,38 @@ func TestCrash_AutoRestart(t *testing.T) {
 	}
 }
 
+func TestFinalLogLineAtBufferBoundary(t *testing.T) {
+	tail := newRingBuffer(1)
+	line := strings.Repeat("x", 64<<10)
+	logPipe("test", "stderr", strings.NewReader(line), tail)
+	if tail.String() != line {
+		t.Errorf("lost unterminated final line, got %d bytes", len(tail.String()))
+	}
+}
+
+func TestOversizedLogLineDoesNotHideFinalDiagnostic(t *testing.T) {
+	tail := newRingBuffer(2)
+	logPipe("test", "stderr", strings.NewReader(strings.Repeat("x", 2<<20)+"\nlast error"), tail)
+	first, last, ok := strings.Cut(tail.String(), "\n")
+	if !ok || len(first) != 1<<20 || last != "last error" {
+		t.Errorf("first line length %d, final diagnostic %q", len(first), last)
+	}
+}
+
+func TestStartup_DiagnosticsBelongToCurrentAttempt(t *testing.T) {
+	p := newProvider(t, "__DIE_STARTUP_TAIL__")
+	for _, detail := range []string{"first failure", ""} {
+		t.Setenv("AMPLIO_TEST_STARTUP_DETAIL", detail)
+		_, err := p.Call(context.Background(), userReq("hi"))
+		if err == nil || !strings.Contains(err.Error(), "code 7") {
+			t.Fatalf("expected startup failure, got %v", err)
+		}
+		if strings.Contains(err.Error(), "first failure") != (detail != "") {
+			t.Errorf("stderr for attempt %q: %v", detail, err)
+		}
+	}
+}
+
 // A bridge that exits during startup (no socket ever bound) must fail in
 // milliseconds via the died-channel, not after the full healthTimeout.
 func TestStartup_EarlyExitFailsFast(t *testing.T) {
@@ -282,7 +314,11 @@ func init() {
 	// Distinct suffixes give distinct proc-cache keys so cooldown-state
 	// doesn't leak between tests.
 	if spec := os.Getenv("AMPLIO_BRIDGE_SPEC"); strings.Contains(spec, "model=__DIE_") {
-		os.Stderr.WriteString("test-bridge: dying without binding (simulated startup failure)\n")
+		if detail, ok := os.LookupEnv("AMPLIO_TEST_STARTUP_DETAIL"); ok {
+			os.Stderr.WriteString(detail) // deliberately no trailing newline
+		} else {
+			os.Stderr.WriteString("test-bridge: dying without binding (simulated startup failure)\n")
+		}
 		os.Exit(7)
 	}
 	var socket string
