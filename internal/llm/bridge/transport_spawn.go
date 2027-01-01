@@ -139,11 +139,6 @@ type proc struct {
 	binary    string
 	specQuery string
 
-	// stderrTail keeps the bridge's last few stderr lines so a startup failure or
-	// an unexpected exit can SHOW them: everything logPipe writes goes to Debug,
-	// which the default level drops.
-	stderrTail *ringBuffer
-
 	mu        sync.Mutex // serializes start/stop/restart and guards the fields below
 	cmd       *exec.Cmd
 	client    *http.Client
@@ -223,7 +218,7 @@ func (m *manager) procFor(key, binary, specQuery string) *proc {
 	if p := m.procs[key]; p != nil {
 		return p
 	}
-	p := &proc{key: key, binary: binary, specQuery: specQuery, stderrTail: newRingBuffer(stderrTailLines)}
+	p := &proc{key: key, binary: binary, specQuery: specQuery}
 	m.procs[key] = p
 	return p
 }
@@ -252,22 +247,26 @@ func (p *proc) startLocked() (err error) {
 	cmd.Env = append(os.Environ(), "AMPLIO_BRIDGE_SPEC="+p.specQuery)
 	cmd.Env = append(cmd.Env, extraSpawnEnv...)
 	setDeathSig(cmd)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return fmt.Errorf("subprocess: stdout pipe: %w", err)
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return fmt.Errorf("subprocess: stderr pipe: %w", err)
-	}
+	// Let os/exec finish copying both streams before Wait returns. Wait closes
+	// StdoutPipe/StderrPipe itself and can otherwise discard a fast exit's logs.
+	stdout, out := io.Pipe()
+	stderr, errOut := io.Pipe()
+	cmd.Stdout, cmd.Stderr = out, errOut
+	cmd.WaitDelay = time.Second // descendants may inherit the output descriptors
 	if err := cmd.Start(); err != nil {
 		_ = os.RemoveAll(tmpDir)
 		return fmt.Errorf("subprocess: start %q: %w", p.binary, err)
 	}
-	go logPipe(p.binary, "stdout", stdout, nil)
-	go logPipe(p.binary, "stderr", stderr, p.stderrTail)
+	tail := newRingBuffer(stderrTailLines)
+	var logs sync.WaitGroup
+	logs.Go(func() {
+		defer stdout.Close()
+		logPipe(p.binary, "stdout", stdout, nil)
+	})
+	logs.Go(func() {
+		defer stderr.Close()
+		logPipe(p.binary, "stderr", stderr, tail)
+	})
 
 	// died is closed by the wait goroutine when the process exits. waitHealthy
 	// selects on it so an early-exit (e.g. ImportError before binding the
@@ -278,11 +277,14 @@ func (p *proc) startLocked() (err error) {
 	client := unixClient(socket)
 	go func() {
 		_ = cmd.Wait()
+		_ = out.Close()
+		_ = errOut.Close()
+		logs.Wait() // include the final line even if it had no trailing newline
 		close(died)
-		p.markDead(cmd)
+		p.markDead(cmd, tail)
 	}()
 
-	if err := waitHealthy(client, cmd, died, p.stderrTail); err != nil {
+	if err := waitHealthy(client, cmd, died, tail); err != nil {
 		_ = cmd.Process.Kill() // no-op if the process already exited
 		_ = os.RemoveAll(tmpDir)
 		return fmt.Errorf("subprocess: bridge %q never became healthy: %w", p.binary, err)
@@ -313,13 +315,13 @@ func (p *proc) stopLocked() {
 
 // markDead flips the proc to not-alive when its process exits, but only if it's
 // still the current cmd (a restart's new process is untouched).
-func (p *proc) markDead(cmd *exec.Cmd) {
+func (p *proc) markDead(cmd *exec.Cmd, stderr *ringBuffer) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.cmd == cmd {
 		p.alive = false
 		attrs := []any{"binary", p.binary, "pid", cmd.Process.Pid}
-		if tail := p.stderrTail.String(); tail != "" {
+		if tail := stderr.String(); tail != "" {
 			attrs = append(attrs, "stderr_tail", tail)
 		}
 		slog.Warn("bridge subprocess exited", attrs...)
@@ -408,10 +410,23 @@ func withStderr(tail *ringBuffer) string {
 // startup used to fail with "see stderr above for diagnostics" pointing at
 // output nobody printed.
 func logPipe(binary, stream string, r io.Reader, tail *ringBuffer) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for sc.Scan() {
-		line := sc.Text()
+	// Limit each retained line, but keep draining later diagnostics even when
+	// a bridge prints more than a megabyte without a newline.
+	const maxLine = 1 << 20
+	reader := bufio.NewReaderSize(r, 64*1024)
+	var buf []byte
+	for {
+		part, more, err := reader.ReadLine()
+		// EOF after a full buffer still leaves an unterminated line to emit.
+		if err != nil && len(buf) == 0 {
+			return
+		}
+		buf = append(buf, part[:min(len(part), maxLine-len(buf))]...)
+		if more {
+			continue
+		}
+		line := string(buf)
+		buf = buf[:0]
 		slog.Debug("bridge", "binary", filepath.Base(binary), "stream", stream, "line", line)
 		if tail != nil {
 			tail.add(line)
